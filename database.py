@@ -174,6 +174,50 @@ def mark_pin_posted(pin_key: str, pinterest_pin_id: Optional[str] = None):
     conn.commit()
     conn.close()
 
+def sync_posted_pins_from_keys(posted_keys) -> int:
+    """Bulk-marks unposted queue rows whose sanitized key already exists in Firebase RTDB."""
+    import re
+    key_set = set(posted_keys or ())
+    if not key_set:
+        return 0
+
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    cursor.execute("SELECT pin_key FROM nail_pins_queue WHERE is_posted = 0")
+    to_mark = [
+        (row[0],)
+        for row in cursor.fetchall()
+        if re.sub(r'[\.\$#\[\]/]', '_', str(row[0])) in key_set
+    ]
+    if to_mark:
+        now = datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S")
+        cursor.executemany(
+            """
+            UPDATE nail_pins_queue
+            SET is_posted = 1,
+                pinterest_pin_id = COALESCE(pinterest_pin_id, 'firebase_synced'),
+                posted_at = COALESCE(posted_at, ?)
+            WHERE pin_key = ?
+            """,
+            [(now, row[0]) for row in to_mark],
+        )
+        conn.commit()
+    conn.close()
+    return len(to_mark)
+
+def get_tutorial_by_id(tutorial_id_num: int) -> Optional[Dict[str, Any]]:
+    """Fetches collection details by numeric row ID (supports legacy /p/{id} routes)."""
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    cursor.execute("SELECT * FROM nail_tutorials WHERE id = ?", (tutorial_id_num,))
+    row = cursor.fetchone()
+    conn.close()
+    if row:
+        d = dict(row)
+        d["images"] = json.loads(d.get("all_images_json") or "[]")
+        return d
+    return None
+
 def get_tutorial_by_slug(slug: str) -> Optional[Dict[str, Any]]:
     """Fetches collection details by slug."""
     conn = get_db_connection()

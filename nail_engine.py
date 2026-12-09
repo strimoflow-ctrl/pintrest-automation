@@ -302,48 +302,61 @@ def _cleanup_banner(banner_path: Optional[Path]):
         pass
 
 
-def post_next_nail_pin(_depth: int = 0) -> bool:
+def post_next_nail_pin() -> bool:
     """
     Pipeline:
-    1. Queue se next unposted pin lo.
-    2. Source image (DB wala image_url) download -> banner lagao.
+    1. Firebase RTDB ke already-posted keys ek single shallow call me sync karo.
+    2. Queue se next unposted pin lo aur source image se banner banao.
     3. Banner wali image seedha Pinterest par upload karo.
     4. Pin create karo, DB + Firebase me record, Telegram alert.
     """
-    if _depth > 25:
-        print("[-] Too many skipped pins in a row, stopping.")
+    if not config.PINTEREST_SESSION:
+        print("[-] PINTEREST_SESSION missing in .env! Cannot post to Pinterest.")
         return False
 
-    pin = database.get_next_unposted_pin()
-    if not pin:
-        print("[*] No unposted nail pins found in queue!")
-        return False
+    posted_keys = firebase_db.get_posted_pin_keys()
+    if posted_keys:
+        synced = database.sync_posted_pins_from_keys(posted_keys)
+        if synced:
+            print(f"[*] Synced {synced} already-posted pins from Firebase RTDB cache.")
+
+    pin = None
+    banner_path = None
+    bad_image_skips = 0
+    while True:
+        candidate = database.get_next_unposted_pin()
+        if not candidate:
+            print("[*] No unposted nail pins found in queue!")
+            return False
+
+        pin_key = candidate["pin_key"]
+        if firebase_db.is_pin_posted_in_firebase(pin_key):
+            database.mark_pin_posted(pin_key, "firebase_synced")
+            continue
+
+        title = candidate["collection_title"]
+        img_idx = candidate["image_index"]
+        print(f"\n[+] Processing Pin #{candidate['id']} ({title} - Look #{img_idx})")
+
+        # 1. Banner banao
+        banner_path = BannerGenerator.create_pinterest_banner([candidate["image_url"]], pin_key, title)
+        if not banner_path:
+            print(f"[-] Banner failed for {pin_key} (source image issue). Marking skipped.")
+            database.mark_pin_posted(pin_key, "skipped_bad_image")
+            bad_image_skips += 1
+            if bad_image_skips >= 25:
+                print("[-] Too many bad source images in a row, stopping.")
+                return False
+            continue
+
+        pin = candidate
+        break
 
     pin_key = pin["pin_key"]
     slug = pin["collection_slug"]
     title = pin["collection_title"]
-    image_url = pin["image_url"]
     img_idx = pin["image_index"]
-
-    if firebase_db.is_pin_posted_in_firebase(pin_key):
-        print(f"[*] Pin #{pin_key} already exists in Firebase RTDB. Skipping...")
-        database.mark_pin_posted(pin_key, "firebase_synced")
-        return post_next_nail_pin(_depth + 1)
-
-    print(f"\n[+] Processing Pin #{pin['id']} ({title} - Look #{img_idx})")
-
-    # 1. Banner banao
-    banner_path = BannerGenerator.create_pinterest_banner([image_url], pin_key, title)
-    if not banner_path:
-        print(f"[-] Banner failed for {pin_key} (source image issue). Marking skipped.")
-        database.mark_pin_posted(pin_key, "skipped_bad_image")
-        return post_next_nail_pin(_depth + 1)
-
     landing_url = f"{config.SITE_BASE_URL}/#/nail/{slug}"
-
-    if not config.PINTEREST_SESSION:
-        print("[-] PINTEREST_SESSION missing in .env! Cannot post to Pinterest.")
-        return False
 
     poster = PinterestPoster(config.PINTEREST_SESSION)
     board_id = poster.get_or_pick_board()
